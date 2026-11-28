@@ -29,7 +29,7 @@ Same package, same `client.py`, new server module.
 | Piece | Change |
 | --- | --- |
 | `client.py` | Add instructor methods beside the existing ones. Add a `teaching_courses()` that filters by role. Add `include_hidden` to `course_contents`. Fix `assignment()` so a bare `assign_id` doesn't fetch every course. |
-| `instructor_server.py` | New `FastMCP("moodle-instructor")`. Re-registers the student read tools that are still useful (courses, course_contents, read, file_text, download, announcements, discussion, search, functions, call) via `mcp.add_tool`, then adds the tools below. Separate entry point `moodle-instructor-mcp` in `pyproject.toml`. |
+| `instructor_server.py` | New `FastMCP("moodle-instructor")`. Re-registers the student read tools that are still useful (courses, course_contents, read, file_text, download, announcements, discussion, search, functions) via `mcp.add_tool`, then adds the tools below. `call` is deliberately not registered (see risk 5). Separate entry point `moodle-instructor-mcp` in `pyproject.toml`. |
 | `server.py` | Untouched, so the student server keeps working and upstream merges stay clean. |
 | `cli.py` | Add `roster`, `submissions`, `queue` subcommands for testing without Claude. |
 | `tests/test_instructor.py` | Tool count, write set, and `MockTransport` tests on recorded, anonymized responses. |
@@ -88,43 +88,61 @@ Ordered by how much damage a mistake does.
    in Moodle for graded assignments so saves sit at "in marking" until released in the browser.
    Grade scales (non-numeric, `grade < 0` in the API) need explicit handling or an explicit refusal.
 
-2. **Student data in the conversation.** Every roster or grade result becomes part of a Claude
+2. **Student-written text steering the server.** Submissions, forum posts and uploaded files are
+   written by the people being graded, and Claude reads them with a token that can grade. Text in a
+   submission can ask for a grade to be saved, an extension granted, or another student's grades
+   sent out through `moodle_message_students` or `moodle_post_announcement` (risk 3 by another
+   route). The host check in `Moodle._file_url` closes the token-theft route only. A docstring that
+   says "confirm first" is not a mitigation here, because the injected text is aimed at exactly that
+   instruction. Mitigations, all outside the model: no `moodle_call` on this server (risk 5); every
+   write tool validates its arguments in code and echoes back what it did; leave write tools on the
+   client's permission prompt, never pre-approved; marking workflow in Moodle so a saved grade is
+   not released until it is checked in the browser; message and announcement tools take only text
+   the instructor has seen, and only recipients in the named course.
+
+3. **Student data in the conversation.** Every roster or grade result becomes part of a Claude
    transcript, which is FERPA-relevant. Mitigations: check the data-retention and training settings on
    the Claude account used; keep instructor tools off any shared or demo account; consider a
    `pseudonymize=True` default that returns "Student 7" with a local userid map, and only reveals names
    on request. Document this in the README before anyone else installs it.
 
-3. **Token power.** The mobile token can do everything you can do in Moodle, including grading all
+4. **Token power.** The mobile token can do everything you can do in Moodle, including grading all
    students. It is the same file, same 0600 permissions, as the student version. Mitigations: `moodle
    logout` when not in active use, periodic key reset on the Security keys page, never put the token
    in an env var that a shell history could capture.
 
-4. **The escape hatch is now a grading tool.** `moodle_call` can invoke `mod_assign_save_grades` for a
-   whole class with no guard. Decision needed: keep it with the docstring rule only, or add a denylist
-   of write functions (`save`, `update`, `delete`, `send`, `add`) that the instructor server refuses
-   unless the dedicated tool exists. Recommendation: denylist, since the dedicated tools cover v1.
+5. **The escape hatch is a grading tool.** `moodle_call` can invoke `mod_assign_save_grades` for a
+   whole class with no guard. Decided: the instructor server does not register `moodle_call` in v1.
+   `moodle call` stays in the CLI, where a person types it. A keyword denylist (`save`, `update`,
+   `delete`, `send`, `add`) was considered and rejected because it leaks: this token can call
+   `core_grades_grader_gradingpanel_point_store`, `mod_assign_submit_grading_form`,
+   `mod_assign_remove_submission`, `mod_assign_reveal_identities` and `mod_assign_lock_submissions`,
+   none of which match. If a generic call tool is wanted later, make it an allowlist of read-style
+   names (`_get_`, `_list_`, `_search_`). This risk is live today on the student server whenever it
+   runs with an instructor token: it reads forum posts and exposes `moodle_call`, so keep that tool
+   on the permission prompt.
 
-5. **API semantics that bite.** `mod_assign_get_submissions` omits students with no submission, so
+6. **API semantics that bite.** `mod_assign_get_submissions` omits students with no submission, so
    "who hasn't submitted" needs `list_participants` minus `get_submissions`. Team submissions and blind
    marking (`blindmarking=1` requires `mod_assign_get_user_mappings`) change shapes. `gradefordisplay`
    is HTML. Due dates are server-local time with no zone marker. Each of these is a test case before
    it is a tool.
 
-6. **Scale.** 25 enrolled courses, several with 20 to 40 students. The student code's per-item calls
+7. **Scale.** 25 enrolled courses, several with 20 to 40 students. The student code's per-item calls
    (`search`, `assignments` with status) would be slow here. `teaching_courses` defaulting to the current
    term, plus caching courses and site info per process, keeps most tools to a handful of calls.
    `mod_assign_get_submissions` takes a list of assignment ids, so the grading queue is one or two calls
    per course.
 
-7. **No safe place to test writes.** Every course is real. Options: a past-term course (F23 or F24
+8. **No safe place to test writes.** Every course is real. Options: a past-term course (F23 or F24
    sections still appear in `courses all`) where a saved grade affects nobody, or ask the admin for a
    sandbox course with a test student. Do not test `save_grade` on a current course.
 
-8. **Upstream drift.** The student's repo will keep moving. Keep `client.py` additions additive and
+9. **Upstream drift.** The student's repo will keep moving. Keep `client.py` additions additive and
    send the generally useful ones (`include_hidden`, the `assignment()` lookup fix, course caching)
    upstream as PRs so the fork stays mergeable.
 
-9. **Moodle version.** Trinity is on 4.5. Function signatures above are 4.x; confirm with
+10. **Moodle version.** Trinity is on 4.5. Function signatures above are 4.x; confirm with
    `moodle call` on each before writing the client method, as the existing extending guide says.
 
 ## Testing
@@ -139,14 +157,14 @@ Ordered by how much damage a mistake does.
 ## Order of work
 
 1. Client: `teaching_courses`, `include_hidden`, `assignment()` lookup fix, course cache. Tests.
-2. `instructor_server.py` with Phase 1 tools and the entry point. Try it in Claude Code for a week.
-3. `moodle_call` denylist and the pseudonymize decision.
+2. `instructor_server.py` with Phase 1 tools and the entry point, without `moodle_call` from the
+   first commit, plus a test that the tool is absent. Try it in Claude Code for a week.
+3. The pseudonymize decision.
 4. Phase 2 writes, one at a time, starting with `post_announcement` (lowest stakes, fully visible).
 5. README section for instructors, including the privacy paragraph.
 
 ## Open decisions
 
 - Pseudonymize by default, or names by default?
-- Denylist in `moodle_call`, or docstring rule only?
 - Ask Trinity's Moodle admin about a custom external service for content authoring, or stay within
   the mobile service for now?
